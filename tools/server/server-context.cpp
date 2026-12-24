@@ -906,8 +906,13 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
 
-    // recurrent-only snapshots for divergent-suffix rollback (pos = tokens processed)
-    std::deque<std::pair<llama_pos, std::vector<uint8_t>>> recr_snaps;
+    // recurrent-only snapshots for divergent-suffix rollback (tracks M-RoPE pos + exact token count)
+    struct recr_snap_entry {
+        llama_pos            pos;
+        size_t               n_tokens;
+        std::vector<uint8_t> data;
+    };
+    std::deque<recr_snap_entry> recr_snaps;
     llama_pos recr_prompt_end = -1;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -6595,31 +6600,36 @@ public:
                         const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
                         auto snap_it = slot.recr_snaps.rend();
                         for (auto it = slot.recr_snaps.rbegin(); it != slot.recr_snaps.rend(); ++it) {
-                            if (it->first > p0) {
+                            if (it->pos > p0 || it->n_tokens > slot.prompt.tokens.size()) {
+                                continue;
+                            }
+                            if (slot.prompt.tokens.pos_next(it->n_tokens) != it->pos) {
                                 continue;
                             }
                             if (snap_it == slot.recr_snaps.rend()) {
                                 snap_it = it; // newest usable fallback
                             }
-                            if (it->first % ub == 0) {
+                            if (it->pos % ub == 0) {
                                 snap_it = it; // newest aligned
                                 break;
                             }
                         }
                         if (snap_it != slot.recr_snaps.rend()) {
                             auto it = snap_it;
-                            const llama_pos snap_pos = it->first;
+                            const llama_pos snap_pos = it->pos;
+                            const size_t snap_n_tokens = it->n_tokens;
                             const bool attn_ok = llama_attn_seq_rm(ctx_tgt, slot.id, snap_pos, -1);
-                            const bool set_ok = attn_ok && llama_recurrent_snapshot_set(ctx_tgt, slot.id, it->second.data(), it->second.size());
+                            const bool set_ok = attn_ok && llama_recurrent_snapshot_set(ctx_tgt, slot.id, it->data.data(), it->data.size());
                             if (attn_ok && set_ok) {
                                 if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, snap_pos, -1)) {
                                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                                 }
-                                SLT_WRN(slot, "partial truncate at [%d, end) restored from recurrent snapshot at %d (replay %d tokens)\n",
-                                        (int) p0, (int) snap_pos, (int) (p0 - snap_pos));
-                                slot.prompt.tokens.keep_first(snap_pos);
-                                slot.stats.n_prompt_cached = snap_pos;
-                                while (!slot.recr_snaps.empty() && slot.recr_snaps.back().first > snap_pos) {
+                                const int32_t replay_n = (int32_t) (slot.prompt.tokens.size() - snap_n_tokens);
+                                SLT_WRN(slot, "partial truncate at [%d, end) restored from recurrent snapshot at pos=%d n_tokens=%zu (replay %d tokens)\n",
+                                        (int) p0, (int) snap_pos, snap_n_tokens, replay_n);
+                                slot.prompt.tokens.keep_first(snap_n_tokens);
+                                slot.stats.n_prompt_cached = snap_n_tokens;
+                                while (!slot.recr_snaps.empty() && slot.recr_snaps.back().pos > snap_pos) {
                                     slot.recr_snaps.pop_back();
                                 }
                                 restored = true;
@@ -6821,7 +6831,7 @@ public:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
-                        slot.recr_prompt_end = slot.task->n_tokens();
+                        slot.recr_prompt_end = slot.prompt.tokens.pos_next();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -7123,12 +7133,16 @@ public:
         if (pnext <= 0) {
             return;
         }
+        // require exact alignment between M-RoPE position pnext and slot.prompt.tokens
+        if (slot.prompt.tokens.pos_next() != pnext) {
+            return;
+        }
         // drop snapshots from an abandoned trajectory (positions ahead of the
         // current processing point after a clear/re-ingest restart)
-        while (!slot.recr_snaps.empty() && slot.recr_snaps.back().first > pnext) {
+        while (!slot.recr_snaps.empty() && slot.recr_snaps.back().pos > pnext) {
             slot.recr_snaps.pop_back();
         }
-        const llama_pos last = slot.recr_snaps.empty() ? -1 : slot.recr_snaps.back().first;
+        const llama_pos last = slot.recr_snaps.empty() ? -1 : slot.recr_snaps.back().pos;
         if (last == pnext) {
             return;
         }
@@ -7137,7 +7151,7 @@ public:
         // capture at the largest ubatch-aligned position not past the prompt
         // end: replaying from there reproduces the original batch grid
         const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
-        const llama_pos prompt_total = slot.task->n_tokens();
+        const llama_pos prompt_total = slot.recr_prompt_end > 0 ? slot.recr_prompt_end : slot.task->n_tokens();
         const llama_pos aligned_target = prompt_total > 0 ? (prompt_total / ub) * ub : -1;
         const bool at_aligned = aligned_target > 0 && pnext >= aligned_target && last < aligned_target;
         if (!force && !crossed && !at_prompt_end && !at_aligned) {
@@ -7150,7 +7164,7 @@ public:
         }
         std::vector<uint8_t> snap;
         if (llama_recurrent_snapshot_get(ctx_tgt, slot.id, snap)) {
-            slot.recr_snaps.emplace_back(pnext, std::move(snap));
+            slot.recr_snaps.push_back({ pnext, slot.prompt.tokens.size(), std::move(snap) });
             static const size_t ring_max = [] {
                 const char * e = std::getenv("BEL_RECR_SNAP_RING");
                 const long v = e ? std::atol(e) : 4;
@@ -7159,8 +7173,8 @@ public:
             while (slot.recr_snaps.size() > ring_max) {
                 slot.recr_snaps.pop_front();
             }
-            SLT_TRC(slot, "recurrent snapshot at %d (%zu bytes, ring %zu)\n",
-                    (int) pnext, slot.recr_snaps.back().second.size(), slot.recr_snaps.size());
+            SLT_TRC(slot, "recurrent snapshot at pos=%d n_tokens=%zu (%zu bytes, ring %zu)\n",
+                    (int) pnext, slot.recr_snaps.back().n_tokens, slot.recr_snaps.back().data.size(), slot.recr_snaps.size());
         }
     }
 
