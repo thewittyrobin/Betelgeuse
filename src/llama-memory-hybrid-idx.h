@@ -215,6 +215,41 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
+    struct lm_kpool_capture {
+        uint32_t n_pool = 0;
+        uint32_t n_new_g = 1;
+        uint32_t n_kv = 0;
+        int32_t  attn_n_kv = 0;
+        uint32_t attn_n_kv_rows = 0;
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * k_idxs = nullptr;
+        ggml_tensor * pool_cells = nullptr;
+        ggml_tensor * pool_idxs = nullptr;
+        ggml_tensor * pool_mask = nullptr;
+        ggml_tensor * tail_idxs = nullptr;
+        ggml_tensor * new_pool_idxs = nullptr;
+        ggml_tensor * new_pool_rep = nullptr;
+        ggml_tensor * new_pool_pos = nullptr;
+    };
+    void lm_capture_kpool(const llama_ubatch & ubatch, uint32_t kpool, lm_kpool_capture & out) const;
+    void lm_capture_recr(size_t idx) { lm_capture_recr_base(idx); }
+    void lm_set_cursor(size_t idx, const lm_kpool_capture & cap) {
+        i_cur = idx;
+        lm_replay = true;
+        lm_set_cursor_base(idx, cap.attn_n_kv, cap.attn_n_kv_rows);
+        if (ctx_idx) {
+            static_cast<llama_kv_cache_context *>(ctx_idx.get())->lm_set_cursor(idx, (int32_t) cap.n_kv, 0);
+        }
+    }
+    void lm_clear_replay() {
+        lm_replay = false;
+        lm_clear_replay_base();
+        if (ctx_idx) {
+            static_cast<llama_kv_cache_context *>(ctx_idx.get())->lm_clear_replay();
+        }
+    }
+
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
     bool has_host_attn() const { return mem && mem->has_host_attn(); }
@@ -268,4 +303,5 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+    bool lm_replay = false;
 };

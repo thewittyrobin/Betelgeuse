@@ -445,6 +445,14 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    void lm_set_cursor(size_t idx, int32_t n_kv_val, uint32_t n_kv_rows_val) {
+        i_cur = idx;
+        n_kv = n_kv_val;
+        n_kv_rows = n_kv_rows_val;
+        lm_replay = true;
+    }
+    void lm_clear_replay() { lm_replay = false; }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -522,4 +530,5 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+    bool lm_replay = false;
 };

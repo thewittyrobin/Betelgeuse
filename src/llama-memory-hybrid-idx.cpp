@@ -987,7 +987,36 @@ bool llama_memory_hybrid_idx_context::next() {
     return llama_memory_hybrid_context::next();
 }
 
+void llama_memory_hybrid_idx_context::lm_capture_kpool(const llama_ubatch & ubatch, uint32_t kpool, lm_kpool_capture & out) const {
+    out.attn_n_kv = (int32_t) get_attn()->get_n_kv();
+    out.attn_n_kv_rows = get_attn()->get_n_kv_rows();
+    if (!get_idx() || kpool == 0 || is_compact_idx()) {
+        return;
+    }
+    out.n_pool = get_n_kpool();
+    out.n_new_g = get_n_kpool_new();
+    out.n_kv = get_idx()->get_n_kv();
+    ggml_init_params gp = { 16 * ggml_tensor_overhead(), nullptr, true };
+    out.ctx.reset(ggml_init(gp));
+    ggml_context * c = out.ctx.get();
+    out.k_idxs        = get_idx()->build_input_k_idxs(c, ubatch);
+    out.pool_cells    = ggml_new_tensor_1d(c, GGML_TYPE_I32, out.n_pool);
+    out.pool_idxs     = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, out.n_pool);
+    out.pool_mask     = ggml_new_tensor_2d(c, GGML_TYPE_F16, out.n_pool, ubatch.n_tokens);
+    out.tail_idxs     = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool - 1, ubatch.n_tokens);
+    out.new_pool_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, out.n_new_g);
+    out.new_pool_rep  = ggml_new_tensor_1d(c, GGML_TYPE_I64, out.n_new_g);
+    out.new_pool_pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * out.n_new_g);
+    out.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
+    get_idx()->set_input_k_idxs(out.k_idxs, &ubatch);
+    set_input_kpool(out.pool_cells, out.pool_idxs, out.pool_mask, out.tail_idxs,
+            nullptr, out.new_pool_idxs, out.new_pool_rep, &ubatch, out.new_pool_pos);
+}
+
 bool llama_memory_hybrid_idx_context::apply() {
+    if (lm_replay) {
+        return true;
+    }
     bool res = llama_memory_hybrid_context::apply();
 
     if (ctx_idx) {

@@ -6151,6 +6151,71 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // Task 3: Layer-Major Whole-Prompt Prefill (BEL_LAYER_MAJOR=1)
+                    static const bool bel_layer_major = []() {
+                        const char * v = std::getenv("BEL_LAYER_MAJOR");
+                        return v && std::atoi(v) != 0;
+                    }();
+                    bool lm_exclusive_slot = true;
+                    for (const auto & other : slots) {
+                        if (other.id != slot.id && other.is_processing()) {
+                            lm_exclusive_slot = false;
+                            break;
+                        }
+                    }
+                    if (bel_layer_major && lm_exclusive_slot && batch.size() == 0 && llama_in_prefill_phase(ctx_tgt) &&
+                            llama_supports_layer_major(ctx_tgt) &&
+                            !slot.need_embd() && !slot.task->is_parent() &&
+                            !(lora_all_alora(slot.lora))) {
+                        const int32_t tail_keep = std::min<int32_t>(slot.task->n_tokens(), std::max<int32_t>(8, (int32_t) llama_n_rs_seq(ctx_tgt) + 2));
+                        const int32_t cur_n = slot.prompt.n_tokens();
+                        const int32_t max_n = slot.task->n_tokens() - tail_keep;
+                        int32_t contig = 0;
+                        while (cur_n + contig < max_n && input_tokens[cur_n + contig] != LLAMA_TOKEN_NULL) {
+                            contig++;
+                        }
+                        if (contig >= 2048) {
+                            std::vector<llama_token> lm_toks((size_t) contig);
+                            for (int32_t k = 0; k < contig; ++k) {
+                                lm_toks[k] = input_tokens[cur_n + k];
+                            }
+                            struct lm_cb_ctx {
+                                common_speculative * spec;
+                                llama_context * ctx_tgt;
+                                int32_t seq_id;
+                            } cb_ctx = { slot.spec, ctx_tgt, slot.id };
+                            auto lm_cb = [](const llama_token * c_toks, const llama_pos * c_pos, int32_t c_n, llama_seq_id sid, void * ud) -> bool {
+                                auto * st = static_cast<lm_cb_ctx *>(ud);
+                                if (!st->spec) {
+                                    return true;
+                                }
+                                common_batch d_batch(st->ctx_tgt);
+                                for (int32_t i = 0; i < c_n; ++i) {
+                                    d_batch.add(c_toks[i], c_pos[i], sid, false);
+                                }
+                                return common_speculative_process(st->spec, d_batch);
+                            };
+                            metrics_pre_decode();
+                            int32_t done_n = 0;
+                            queue_tasks.yield_to_queue([&]() {
+                                done_n = llama_prefill_layer_major(ctx_tgt, lm_toks.data(), contig, slot.prompt.tokens.pos_next(), slot.id, lm_cb, &cb_ctx);
+                            });
+                            if (done_n > 0) {
+                                for (int32_t k = 0; k < done_n; ++k) {
+                                    slot.prompt.tokens.push_back(lm_toks[k]);
+                                }
+                                slot.stats.n_prompt_processed += done_n;
+                                slot.stats.set_prompt_last(ggml_time_us());
+                                metrics_queue_prompt((uint64_t) done_n);
+                                metrics_flush_prompt();
+                            } else if (done_n < -1) {
+                                send_error(slot, "layer-major prefill failed", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process

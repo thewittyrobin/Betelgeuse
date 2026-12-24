@@ -226,6 +226,8 @@ struct llama_context {
     bool enter_prefill_phase(int32_t n_prompt_tokens);
     void exit_prefill_phase();
     bool in_prefill_phase() const { return prefill_phase_active; }
+    bool supports_layer_major() const;
+    int32_t prefill_layer_major(const llama_token * tokens, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id, llama_lm_chunk_cb cb, void * user_data);
     bel_memory_ledger get_memory_ledger() const { return mem_governor.last_ledger(); }
     const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
 
@@ -618,6 +620,12 @@ private:
     int32_t prefill_stream_n_slots = 2; // staging slots actually allocated (1 on tight VRAM)
     ggml_context_ptr        prefill_stage_ctx;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> prefill_stage_map;
+    int32_t lm_cur_il_start = -1;
+    int32_t lm_cur_il_end   = -1;
+    const void * lm_cur_kpool_cap = nullptr;
+    ggml_tensor * lm_cur_hc_in  = nullptr;
+    ggml_tensor * lm_cur_hc_out = nullptr;
+    bool lm_stream_in_stage1 = false;
     std::vector<ggml_cuda_prefill_stream_layer>            prefill_stream_layers;
     ggml_cuda_prefill_stream_plan                          prefill_stream_plan = {};
     void (*prefill_set_plan_fn)(ggml_backend_t, ggml_cuda_prefill_stream_plan *) = nullptr;

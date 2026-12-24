@@ -4140,6 +4140,11 @@ llm_graph_params llama_context::graph_params(
         /*.moe_n_layer =*/ 0,
         /*.prefill_stage_map =*/ prefill_phase_active && !prefill_stage_map.empty() ? &prefill_stage_map : nullptr,
         /*.verify =*/ verify,
+        /*.lm_il_start =*/ lm_cur_il_start,
+        /*.lm_il_end   =*/ lm_cur_il_end,
+        /*.lm_kpool_cap =*/ lm_cur_kpool_cap,
+        /*.lm_hc_in    =*/ lm_cur_hc_in,
+        /*.lm_hc_out   =*/ lm_cur_hc_out,
     };
 }
 
@@ -4186,7 +4191,7 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    const bool use_stream = prefill_phase_active && !prefill_stream_layers.empty() && prefill_set_plan_fn != nullptr && prefill_gpu_backend != nullptr;
+    const bool use_stream = !lm_stream_in_stage1 && prefill_phase_active && !prefill_stream_layers.empty() && prefill_set_plan_fn != nullptr && prefill_gpu_backend != nullptr;
     if (use_stream) {
         prefill_stream_plan = {};
         prefill_stream_plan.selective = bel_prefill_stream_cfg() == BEL_STREAM_SELECTIVE;
@@ -5269,8 +5274,19 @@ uint32_t llama_context::probe_safe_prefill_ubatch(
     if (!memory || gpu_idx >= backend_ptrs.size()) {
         return chosen_ub;
     }
-    size_t free_vram = 0, tot_vram = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(backend_ptrs[gpu_idx]), &free_vram, &tot_vram);
+    std::vector<size_t> gpu_free(backend_ptrs.size(), 0);
+    std::vector<bool>   is_gpu(backend_ptrs.size(), false);
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+        const auto dt = ggml_backend_dev_type(dev);
+        if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(dev, &f, &t);
+            gpu_free[i] = f;
+            is_gpu[i]   = true;
+        }
+    }
+    const size_t free_vram = gpu_free[gpu_idx];
 
     const size_t max_nodes = this->graph_max_nodes();
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -5297,10 +5313,24 @@ uint32_t llama_context::probe_safe_prefill_ubatch(
                 __func__, cand, probe_sizes[gpu_idx] / 1048576.0, free_vram / 1048576.0,
                 reserve_bytes / 1048576.0, (void *) pgf);
         if (pgf != nullptr) {
-            if (probe_sizes[gpu_idx] + reserve_bytes <= free_vram) {
+            bool all_with_reserve = true;
+            bool all_fit          = true;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (!is_gpu[i] || probe_sizes[i] == 0) {
+                    continue;
+                }
+                const size_t res_i = (i == gpu_idx) ? reserve_bytes : (128ULL << 20);
+                if (probe_sizes[i] + res_i > gpu_free[i]) {
+                    all_with_reserve = false;
+                }
+                if (probe_sizes[i] > gpu_free[i]) {
+                    all_fit = false;
+                }
+            }
+            if (all_with_reserve) {
                 return cand;
             }
-            if (probe_sizes[gpu_idx] <= free_vram) {
+            if (all_fit) {
                 smallest_valid = cand;
             }
         }
@@ -5388,7 +5418,7 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         std::vector<ggml_tensor *> w;
     };
     std::vector<host_layer> host_layers;
-    if (!fixed_layout && stream_mode != BEL_STREAM_OFF && prefill_set_plan_fn != nullptr && loras->empty()) {
+    if (!fixed_layout && stream_mode != BEL_STREAM_OFF && prefill_set_plan_fn != nullptr) {
         ggml_backend_dev_t gpu_dev = ggml_backend_get_device(backend_ptrs[gpu_idx]);
         for (uint32_t il = 0; il < model.layers.size(); ++il) {
             if (model.dev_layer(il) != gpu_dev) {
@@ -5410,6 +5440,11 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
             for (const ggml_tensor * w : ts) {
                 if (model.w_scales.scale.count(w) > 0 || model.w_scales.input_scale.count(w) > 0 || model.hdmd.rot.count(w) > 0) {
                     has_extra = true;
+                }
+                for (const auto & [adapter, scale] : *loras) {
+                    if (scale != 0.0f && adapter->ab_map.count(w->name) > 0) {
+                        has_extra = true;
+                    }
                 }
             }
             if (!has_extra && ts.size() <= 4) {
@@ -6764,6 +6799,355 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
         case LLAMA_PROCESS_TYPE_VERIFY: return ctx->decode(*batch, true);
     }
     return -1;
+}
+
+bool llama_context::supports_layer_major() const {
+    if (!prefill_phase_active || prefill_stream_layers.empty() || model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    if (cparams.embeddings || cparams.training || !cparams.causal_attn || (cparams.n_seq_max > 1 && !cparams.kv_unified)) {
+        return false;
+    }
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!hyb || hyb->is_compact_idx()) {
+        return false;
+    }
+    const int32_t lm_start = prefill_stream_layers.front().il;
+    const int32_t lm_end   = prefill_stream_layers.back().il + 1;
+    if (lm_start <= 0 || lm_end >= (int32_t) model.hparams.n_layer()) {
+        return false;
+    }
+    return prefill_gpu_backend != nullptr;
+}
+
+int32_t llama_context::prefill_layer_major(
+        const llama_token * tokens, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id,
+        llama_lm_chunk_cb cb, void * user_data) {
+    if (!supports_layer_major() || n_tokens <= 0) {
+        return -1;
+    }
+
+    const int64_t t_all0    = ggml_time_us();
+    const int32_t lm_start  = prefill_stream_layers.front().il;
+    const int32_t lm_end    = prefill_stream_layers.back().il + 1;
+    const uint32_t U        = std::max<uint32_t>(1u, cparams.n_ubatch);
+    const int32_t n_embd    = (int32_t) model.hparams.n_embd;
+    const int32_t hc        = (int32_t) model.hparams.dsv4_hc_mult;
+    const int32_t n_embd_hc = n_embd * hc;
+
+    std::unordered_map<int32_t, size_t> il_to_stream;
+    for (size_t i = 0; i < prefill_stream_layers.size(); ++i) {
+        il_to_stream[prefill_stream_layers[i].il] = i;
+    }
+
+    // Try placing the activation pool in CUDA0 VRAM (moe_cache is released during prefill_phase).
+    // Keep >= 512 MiB headroom on CUDA0 so CUDA Graphs & compute buffers stay comfortable.
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(prefill_gpu_backend);
+    size_t free_vram = 0, tot_vram = 0;
+    ggml_backend_dev_memory(gpu_dev, &free_vram, &tot_vram);
+
+    const bool want_vram = bel_env_int("BEL_LM_ACT_VRAM", 1) != 0;
+    const size_t chunk_bytes = (size_t) U * (size_t) n_embd_hc * sizeof(float);
+    const size_t vram_headroom = (size_t) std::max(256, bel_env_int("BEL_LM_VRAM_RESERVE_MIB", 512)) << 20;
+    const uint32_t S_env = (uint32_t) std::max<int>(U, bel_env_int("BEL_LM_SUPER_BATCH", 24576));
+    const uint32_t n_tok_round = ((uint32_t) n_tokens + U - 1) / U * U;
+    uint32_t S = std::min(S_env, n_tok_round);
+    if (S < U) S = U;
+
+    bool act_in_vram = false;
+    if (want_vram && free_vram > vram_headroom + 6 * chunk_bytes) {
+        const size_t avail_vram = free_vram - vram_headroom;
+        const uint32_t max_vram_K = (uint32_t) ((avail_vram - 2 * chunk_bytes) / chunk_bytes);
+        if (max_vram_K >= 4) {
+            const uint32_t S_vram_cap = max_vram_K * U;
+            if (S > S_vram_cap) {
+                S = S_vram_cap;
+            }
+            act_in_vram = true;
+        }
+    }
+
+    const int32_t max_K = (int32_t) ((S + U - 1) / U);
+    auto * hbuft = ggml_backend_dev_host_buffer_type(gpu_dev);
+    ggml_backend_buffer_type_t gpu_buft  = ggml_backend_dev_buffer_type(gpu_dev);
+    ggml_backend_buffer_type_t host_buft = hbuft ? hbuft : ggml_backend_cpu_buffer_type();
+
+    ggml_init_params gp = { (size_t) (max_K + 2) * ggml_tensor_overhead() + 4096, nullptr, true };
+    ggml_context_ptr act_ctx(ggml_init(gp));
+    std::vector<ggml_tensor *> act_tensors(max_K, nullptr);
+    for (int32_t c = 0; c < max_K; ++c) {
+        act_tensors[c] = ggml_new_tensor_2d(act_ctx.get(), GGML_TYPE_F32, n_embd_hc, U);
+    }
+    ggml_tensor * dev_hc_in  = nullptr;
+    ggml_tensor * dev_hc_out = nullptr;
+    ggml_backend_buffer_ptr act_buf;
+
+    if (act_in_vram) {
+        dev_hc_in  = ggml_new_tensor_2d(act_ctx.get(), GGML_TYPE_F32, n_embd_hc, U);
+        dev_hc_out = ggml_new_tensor_2d(act_ctx.get(), GGML_TYPE_F32, n_embd_hc, U);
+        act_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(act_ctx.get(), gpu_buft));
+        if (!act_buf) {
+            act_in_vram = false;
+            dev_hc_in   = nullptr;
+            dev_hc_out  = nullptr;
+            act_ctx.reset(ggml_init(gp));
+            for (int32_t c = 0; c < max_K; ++c) {
+                act_tensors[c] = ggml_new_tensor_2d(act_ctx.get(), GGML_TYPE_F32, n_embd_hc, U);
+            }
+        }
+    }
+    if (!act_buf) {
+        act_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(act_ctx.get(), host_buft));
+        if (!act_buf) {
+            act_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(act_ctx.get(), ggml_backend_cpu_buffer_type()));
+            if (!act_buf) {
+                return -2;
+            }
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: starting layer-major prefill tokens=%d, S=%u (max_K=%d, U=%u), layers=[%d..%d), act_buf=%.1f MiB (%s, free_vram=%.1f MiB)\n",
+            __func__, n_tokens, S, max_K, U, lm_start, lm_end,
+            ggml_backend_buffer_get_size(act_buf.get()) / 1048576.0,
+            act_in_vram ? "CUDA0_VRAM" : "CUDA_Host",
+            free_vram / 1048576.0);
+
+    const uint32_t kpool = model.hparams.indexer_kpool;
+    int32_t processed = 0;
+
+    int64_t t_s0_us = 0, t_dma_us = 0, t_gdn_us = 0, t_qsa_us = 0, t_act_us = 0, t_s2_us = 0, t_cb_us = 0;
+
+    auto cleanup_lm = [&]() {
+        invalidate_graph_cache(false);
+        lm_cur_il_start  = -1;
+        lm_cur_il_end    = -1;
+        lm_cur_kpool_cap = nullptr;
+        lm_cur_hc_in     = nullptr;
+        lm_cur_hc_out    = nullptr;
+        lm_stream_in_stage1 = false;
+    };
+
+    while (processed < n_tokens) {
+        const int32_t n_sb = std::min<int32_t>((int32_t) S, n_tokens - processed);
+        const int32_t K    = (n_sb + (int32_t) U - 1) / (int32_t) U;
+
+        llama_batch_ext sb_batch(
+                (size_t) n_sb, model.hparams.n_embd_inp(), model.hparams.n_embd_inp_enc(),
+                (llama_seq_id) cparams.n_seq_max, memory.get(),
+                (llama_token) model.vocab.n_tokens(), model.hparams.n_pos_per_embd());
+        for (int32_t i = 0; i < n_sb; ++i) {
+            const int32_t idx = sb_batch.add_token(seq_id);
+            const llama_pos p = pos0 + processed + i;
+            const llama_pos pos4[4] = { p, p, p, 0 };
+            sb_batch.set_token_id(idx, tokens[processed + i]);
+            sb_batch.set_token_pos(idx, pos4);
+            sb_batch.set_output(idx, false);
+        }
+        if (!balloc->init(sb_batch, model.vocab, false)) {
+            cleanup_lm();
+            return -1;
+        }
+        governor_ensure_batch((uint32_t) n_sb);
+        memory_update(false);
+
+        auto mctx_ptr = memory->init_batch(*balloc, U, false);
+        if (!mctx_ptr || mctx_ptr->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+            cleanup_lm();
+            return -2;
+        }
+        auto * mctx_hyb = static_cast<llama_memory_hybrid_idx_context *>(mctx_ptr.get());
+
+        std::vector<llama_ubatch> chunk_ubs;
+        std::vector<llama_memory_hybrid_idx_context::lm_kpool_capture> caps(K);
+        chunk_ubs.reserve(K);
+
+        if (output_reserve(1) < 1) {
+            cleanup_lm();
+            return -2;
+        }
+
+        // Stage 0: Head [0, lm_start) chunk-by-chunk + capture exact causal kpool/attn metadata
+        invalidate_graph_cache(false);
+        lm_stream_in_stage1 = true;
+        for (int32_t c = 0; c < K; ++c) {
+            const int64_t ts = ggml_time_us();
+            const llama_ubatch & ub = mctx_hyb->get_ubatch();
+            chunk_ubs.push_back(ub);
+            n_outputs = 0;
+
+            mctx_hyb->lm_clear_replay();
+            if (!mctx_hyb->apply()) {
+                cleanup_lm();
+                return -2;
+            }
+            mctx_hyb->lm_capture_recr((size_t) c);
+            mctx_hyb->lm_capture_kpool(ub, kpool, caps[c]);
+            mctx_hyb->lm_set_cursor((size_t) c, caps[c]);
+
+            lm_cur_il_start  = 0;
+            lm_cur_il_end    = lm_start;
+            lm_cur_kpool_cap = nullptr;
+            lm_cur_hc_in     = nullptr;
+            lm_cur_hc_out    = act_in_vram ? dev_hc_out : nullptr;
+            ggml_status st = GGML_STATUS_SUCCESS;
+            auto * res = process_ubatch(ub, LLM_GRAPH_TYPE_DEFAULT, mctx_hyb, st);
+            if (!res) {
+                cleanup_lm();
+                return -3;
+            }
+            if (act_in_vram) {
+                ggml_backend_tensor_copy_async(prefill_gpu_backend, prefill_gpu_backend, dev_hc_out, act_tensors[c]);
+                synchronize();
+            } else {
+                synchronize();
+                ggml_backend_tensor_get(res->get_lm_hc(), act_tensors[c]->data, 0,
+                        (size_t) ub.n_tokens * n_embd_hc * sizeof(float));
+            }
+            t_s0_us += ggml_time_us() - ts;
+
+            if (c + 1 < K && !mctx_hyb->next()) break;
+        }
+
+        // Stage 1: Layer-major [lm_start, lm_end) — upload each offloaded layer ONCE for all K chunks
+        const bool orig_rs_replay = cparams.rs_replay;
+        for (int32_t il = lm_start; il < lm_end; ++il) {
+            invalidate_graph_cache(false);
+            const bool is_recr = model.hparams.is_recr(il);
+            cparams.rs_replay = orig_rs_replay && is_recr;
+            auto sit = il_to_stream.find(il);
+            if (sit != il_to_stream.end()) {
+                const int64_t td = ggml_time_us();
+                const auto & sl = prefill_stream_layers[sit->second];
+                for (int t = 0; t < sl.n_tensors; ++t) {
+                    ggml_backend_tensor_set_async(prefill_gpu_backend, const_cast<ggml_tensor *>(sl.tensors[t]), sl.hosts[t], 0, sl.total_bytes[t]);
+                    prefill_stream_bytes_total += sl.total_bytes[t];
+                    prefill_stream_dma_total++;
+                }
+                ggml_backend_synchronize(prefill_gpu_backend);
+                t_dma_us += ggml_time_us() - td;
+            }
+
+            lm_cur_il_start = il;
+            lm_cur_il_end   = il + 1;
+            lm_cur_hc_in    = act_in_vram ? dev_hc_in  : nullptr;
+            lm_cur_hc_out   = act_in_vram ? dev_hc_out : nullptr;
+            for (int32_t c = 0; c < K; ++c) {
+                llama_ubatch ub = chunk_ubs[c];
+                ub.token = nullptr;
+                ub.embd  = act_in_vram ? nullptr : (float *) act_tensors[c]->data;
+                if (act_in_vram) {
+                    const int64_t ta = ggml_time_us();
+                    ggml_backend_tensor_copy_async(prefill_gpu_backend, prefill_gpu_backend, act_tensors[c], dev_hc_in);
+                    t_act_us += ggml_time_us() - ta;
+                }
+                mctx_hyb->lm_set_cursor((size_t) c, caps[c]);
+                lm_cur_kpool_cap = is_recr ? nullptr : &caps[c];
+                n_outputs = 0;
+
+                const int64_t tc = ggml_time_us();
+                ggml_status st = GGML_STATUS_SUCCESS;
+                auto * res = process_ubatch(ub, LLM_GRAPH_TYPE_DEFAULT, mctx_hyb, st);
+                if (!res) {
+                    cparams.rs_replay = orig_rs_replay;
+                    cleanup_lm();
+                    return -3;
+                }
+                if (act_in_vram) {
+                    ggml_backend_tensor_copy_async(prefill_gpu_backend, prefill_gpu_backend, dev_hc_out, act_tensors[c]);
+                    synchronize();
+                } else {
+                    synchronize();
+                    const int64_t ta = ggml_time_us();
+                    ggml_backend_tensor_get(res->get_lm_hc(), act_tensors[c]->data, 0,
+                            (size_t) ub.n_tokens * n_embd_hc * sizeof(float));
+                    t_act_us += ggml_time_us() - ta;
+                }
+                const int64_t dt_c = ggml_time_us() - tc;
+                if (is_recr) t_gdn_us += dt_c;
+                else         t_qsa_us += dt_c;
+            }
+        }
+
+        cparams.rs_replay = orig_rs_replay;
+        invalidate_graph_cache(false);
+        // Stage 2: Tail [lm_end, n_layer) chunk-by-chunk -> emits h_nextn for MTP ctx_dft
+        const int32_t n_layer_trunk = (int32_t) model.hparams.n_layer();
+        for (int32_t c = 0; c < K; ++c) {
+            const int64_t ts2 = ggml_time_us();
+            llama_ubatch ub = chunk_ubs[c];
+            ub.token = nullptr;
+            ub.embd  = act_in_vram ? nullptr : (float *) act_tensors[c]->data;
+            if (ub.data && ub.data->batch_idxs.size() == ub.n_tokens) {
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    ub.data->batch_idxs[i] = i;
+                }
+            }
+            if (act_in_vram) {
+                ggml_backend_tensor_copy_async(prefill_gpu_backend, prefill_gpu_backend, act_tensors[c], dev_hc_in);
+            }
+            if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && h_nextn_backend != nullptr && ev_h_nextn_read_recorded) {
+                ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+            }
+            mctx_hyb->lm_set_cursor((size_t) c, caps[c]);
+            lm_cur_il_start  = lm_end;
+            lm_cur_il_end    = n_layer_trunk;
+            lm_cur_kpool_cap = &caps[c];
+            lm_cur_hc_in     = act_in_vram ? dev_hc_in : nullptr;
+            lm_cur_hc_out    = nullptr;
+            n_outputs = 0;
+
+            ggml_status st = GGML_STATUS_SUCCESS;
+            auto * res = process_ubatch(ub, LLM_GRAPH_TYPE_DEFAULT, mctx_hyb, st);
+            if (!res) {
+                cleanup_lm();
+                return -3;
+            }
+            if (cparams.embeddings_nextn && !cparams.embeddings_nextn_dev && res->get_h_nextn() && embd_nextn.data) {
+                const uint32_t n_out_dim = model.hparams.n_embd_out();
+                ggml_backend_t bh = ggml_backend_sched_get_tensor_backend(active_sched(), res->get_h_nextn());
+                if (bh) {
+                    ggml_backend_tensor_get_async(bh, res->get_h_nextn(), embd_nextn.data, 0, (size_t) ub.n_tokens * n_out_dim * sizeof(float));
+                }
+            }
+            if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && h_nextn_backend != nullptr) {
+                ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+                ev_h_nextn_written_recorded = true;
+            }
+            synchronize();
+            t_s2_us += ggml_time_us() - ts2;
+
+            if (cb) {
+                const int64_t tcb = ggml_time_us();
+                const int32_t off_in_sb = (int32_t) (c * U);
+                if (!cb(tokens + processed + off_in_sb, ub.pos, (int32_t) ub.n_tokens, seq_id, user_data)) {
+                    cleanup_lm();
+                    return -4;
+                }
+                t_cb_us += ggml_time_us() - tcb;
+            }
+        }
+
+        cleanup_lm();
+        n_p_eval += n_sb;
+        processed += n_sb;
+    }
+
+    const double tot_ms = (ggml_time_us() - t_all0) / 1000.0;
+    LLAMA_LOG_INFO("%s: done tokens=%d in %.1f ms (%.1f t/s) [vram_act=%d S=%u K_max=%d | s0=%.0fms dma=%.0fms gdn=%.0fms qsa=%.0fms act=%.0fms s2=%.0fms mtp_cb=%.0fms]\n",
+            __func__, processed, tot_ms, processed * 1000.0 / std::max(1.0, tot_ms),
+            act_in_vram ? 1 : 0, S, max_K,
+            t_s0_us / 1000.0, t_dma_us / 1000.0, t_gdn_us / 1000.0, t_qsa_us / 1000.0,
+            t_act_us / 1000.0, t_s2_us / 1000.0, t_cb_us / 1000.0);
+
+    return processed;
+}
+
+bool llama_supports_layer_major(const llama_context * ctx) {
+    return ctx && ctx->supports_layer_major();
+}
+
+int32_t llama_prefill_layer_major(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id, llama_lm_chunk_cb cb, void * user_data) {
+    return ctx ? ctx->prefill_layer_major(tokens, n_tokens, pos0, seq_id, cb, user_data) : -1;
 }
 
 int32_t llama_process_moe_draft_verify(llama_context * ctx, llama_batch_ext * batch) {

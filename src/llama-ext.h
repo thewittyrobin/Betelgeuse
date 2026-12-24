@@ -14,6 +14,9 @@
 
 // Process one complete target verification batch and wait for its graph.
 LLAMA_API int32_t llama_process_moe_draft_verify(struct llama_context * ctx, struct llama_batch_ext * batch);
+typedef bool (*llama_lm_chunk_cb)(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_seq_id seq_id, void * user_data);
+LLAMA_API bool llama_supports_layer_major(const struct llama_context * ctx);
+LLAMA_API int32_t llama_prefill_layer_major(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id, llama_lm_chunk_cb cb, void * user_data);
 
 //
 // llama architecture queries

@@ -206,6 +206,17 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    struct lm_recr_state {
+        uint32_t n_rs = 0;
+        uint32_t head = 0;
+        int32_t  rs_z = -1;
+        bool     rs_in_place = false;
+        std::vector<int32_t>  s_copy_vals;
+        std::vector<uint32_t> rs_rep_vals;
+    };
+    void lm_capture_state(size_t idx);
+    void lm_set_cursor(size_t idx) { i_next = idx; lm_replay = true; }
+    void lm_clear_replay() { lm_replay = false; }
 
 private:
     const llama_memory_status status;
@@ -222,4 +233,6 @@ private:
     //
 
     const bool is_full = false;
+    bool lm_replay = false;
+    std::vector<lm_recr_state> lm_states;
 };

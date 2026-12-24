@@ -146,6 +146,19 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    void lm_capture_recr_base(size_t idx) {
+        const_cast<llama_memory_recurrent_context *>(get_recr())->lm_capture_state(idx);
+    }
+    void lm_set_cursor_base(size_t idx, int32_t attn_n_kv, uint32_t attn_n_kv_rows) {
+        i_next = idx;
+        const_cast<llama_kv_cache_context *>(get_attn())->lm_set_cursor(idx, attn_n_kv, attn_n_kv_rows);
+        const_cast<llama_memory_recurrent_context *>(get_recr())->lm_set_cursor(idx);
+    }
+    void lm_clear_replay_base() {
+        const_cast<llama_kv_cache_context *>(get_attn())->lm_clear_replay();
+        const_cast<llama_memory_recurrent_context *>(get_recr())->lm_clear_replay();
+    }
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;

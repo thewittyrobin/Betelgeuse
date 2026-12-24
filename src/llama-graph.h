@@ -937,6 +937,11 @@ struct llm_graph_params {
     int32_t moe_n_layer = 0;
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * prefill_stage_map = nullptr;
     bool verify = false;
+    int32_t lm_il_start = -1;
+    int32_t lm_il_end   = -1;
+    const void * lm_kpool_cap = nullptr;
+    ggml_tensor * lm_hc_in     = nullptr;
+    ggml_tensor * lm_hc_out    = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1013,6 +1018,11 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             prefill_stage_map == other.prefill_stage_map &&
             verify == other.verify &&
+            lm_il_start == other.lm_il_start &&
+            lm_il_end == other.lm_il_end &&
+            lm_kpool_cap == other.lm_kpool_cap &&
+            lm_hc_in == other.lm_hc_in &&
+            lm_hc_out == other.lm_hc_out &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1039,6 +1049,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_lm_hc()       const { return t_lm_hc; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1082,6 +1093,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_lm_hc       = nullptr; // [n_embd, hc, n_tokens] layer-major intermediate residual
 
     std::vector<ggml_tensor *> t_layer_inp;
 

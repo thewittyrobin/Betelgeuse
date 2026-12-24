@@ -3308,6 +3308,9 @@ bool llama_kv_cache_context::next() {
 
 bool llama_kv_cache_context::apply() {
     assert(!llama_memory_status_is_fail(status));
+    if (lm_replay) {
+        return true;
+    }
 
     // no ubatches -> this is a KV cache update
     if (ubatches.empty()) {

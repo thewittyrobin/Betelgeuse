@@ -1425,6 +1425,9 @@ bool llama_memory_recurrent_context::next() {
 
 bool llama_memory_recurrent_context::apply() {
     assert(!llama_memory_status_is_fail(status));
+    if (lm_replay) {
+        return true;
+    }
 
     // no ubatches -> this is an update
     if (ubatches.empty()) {
@@ -1449,19 +1452,52 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
     return ubatches[i_next];
 }
 
+void llama_memory_recurrent_context::lm_capture_state(size_t idx) {
+    const bool prev = lm_replay;
+    lm_replay = false;
+    if (lm_states.size() <= idx) {
+        lm_states.resize(idx + 1);
+    }
+    lm_recr_state st;
+    st.n_rs        = get_n_rs();
+    st.head        = get_head();
+    st.rs_z        = get_rs_z();
+    st.rs_in_place = get_rs_in_place();
+    st.s_copy_vals.resize(st.n_rs);
+    st.rs_rep_vals.resize(st.n_rs);
+    for (uint32_t i = 0; i < st.n_rs; ++i) {
+        st.s_copy_vals[i] = s_copy((int) i);
+        st.rs_rep_vals[i] = get_rs_rep((int) i);
+    }
+    lm_states[idx] = std::move(st);
+    lm_replay = prev;
+}
+
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
+    if (lm_replay && i_next < lm_states.size()) {
+        return lm_states[i_next].n_rs;
+    }
     return is_full ? mem->size : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
+    if (lm_replay && i_next < lm_states.size()) {
+        return lm_states[i_next].head;
+    }
     return is_full ? 0 : mem->head;
 }
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
+    if (lm_replay && i_next < lm_states.size()) {
+        return lm_states[i_next].rs_z;
+    }
     return is_full ? 0 : mem->rs_z;
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (lm_replay && i_next < lm_states.size()) {
+        return lm_states[i_next].rs_in_place;
+    }
     // rollback snapshots, zeroed states and extra states go through the gather
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
@@ -1515,10 +1551,16 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
+    if (lm_replay && i_next < lm_states.size() && i >= 0 && (size_t) i < lm_states[i_next].rs_rep_vals.size()) {
+        return lm_states[i_next].rs_rep_vals[i];
+    }
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
+    if (lm_replay && i_next < lm_states.size() && i >= 0 && (size_t) i < lm_states[i_next].s_copy_vals.size()) {
+        return lm_states[i_next].s_copy_vals[i];
+    }
     const uint32_t cell_idx = i + mem->head;
     const int32_t  src0     = mem->cells[cell_idx].src0;
 
