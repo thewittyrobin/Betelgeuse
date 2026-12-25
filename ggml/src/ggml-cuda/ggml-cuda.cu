@@ -3354,6 +3354,56 @@ void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct gg
     cuda_ctx->prefill_plan = plan;
 }
 
+static void ggml_backend_cuda_prefill_slot_upload_async(
+        ggml_backend_t backend,
+        const struct ggml_cuda_prefill_stream_layer * layer,
+        bool wait_compute_slot) {
+    if (!backend || !layer) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    const size_t slot = (size_t) std::max<int32_t>(0, layer->slot);
+    cudaStream_t copy_s = cuda_ctx->prefill_copy_stream();
+    while (cuda_ctx->prefill_copy_events.size() <= slot) {
+        cudaEvent_t ev = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        cuda_ctx->prefill_copy_events.push_back(ev);
+    }
+    while (cuda_ctx->prefill_compute_events.size() <= slot) {
+        cudaEvent_t ev = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        cuda_ctx->prefill_compute_events.push_back(ev);
+    }
+    if (wait_compute_slot) {
+        CUDA_CHECK(cudaStreamWaitEvent(copy_s, cuda_ctx->prefill_compute_events[slot], 0));
+    }
+    for (int t = 0; t < layer->n_tensors; ++t) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            layer->tensors[t]->data, layer->hosts[t], layer->total_bytes[t],
+            cudaMemcpyHostToDevice, copy_s));
+    }
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_copy_events[slot], copy_s));
+}
+
+static void ggml_backend_cuda_prefill_slot_sync(ggml_backend_t backend, int32_t slot_i, bool wait_copy) {
+    if (!backend) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    const size_t slot = (size_t) std::max<int32_t>(0, slot_i);
+    if (wait_copy) {
+        if (slot < cuda_ctx->prefill_copy_events.size()) {
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->prefill_copy_events[slot], 0));
+        }
+    } else {
+        if (slot < cuda_ctx->prefill_compute_events.size()) {
+            CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_compute_events[slot], cuda_ctx->stream()));
+        }
+    }
+}
+
 static int ggml_backend_cuda_moe_cache_overlap_max_batch(ggml_backend_t backend, enum ggml_type type) {
     if (!ggml_is_quantized(type)) {
         return 0;
@@ -6144,6 +6194,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
         return (void *)ggml_backend_cuda_set_prefill_stream_plan;
+    }
+    if (strcmp(name, "ggml_backend_cuda_prefill_slot_upload_async") == 0) {
+        return (void *)ggml_backend_cuda_prefill_slot_upload_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_prefill_slot_sync") == 0) {
+        return (void *)ggml_backend_cuda_prefill_slot_sync;
     }
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
     if (strcmp(name, "ggml_backend_cuda_vmm_page") == 0) {

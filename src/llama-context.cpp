@@ -1332,8 +1332,10 @@ llama_context::llama_context(
             if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_ptrs[i]));
                 if (auto fn = (decltype(prefill_set_plan_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_prefill_stream_plan")) {
-                    prefill_gpu_backend = backend_ptrs[i];
-                    prefill_set_plan_fn = fn;
+                    prefill_gpu_backend    = backend_ptrs[i];
+                    prefill_set_plan_fn    = fn;
+                    prefill_slot_upload_fn = (decltype(prefill_slot_upload_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_prefill_slot_upload_async");
+                    prefill_slot_sync_fn   = (decltype(prefill_slot_sync_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_prefill_slot_sync");
                     break;
                 }
             }
@@ -5550,12 +5552,15 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
             candidates.push_back(std::max<uint32_t>(1u, std::min(orig_n_ubatch, bank_cap)));
         }
     } else {
-        if (ub_cfg <= 0) {
-            if (n_prompt_tokens >= 1536) add_cand(BEL_PREFILL_UBATCH_MAX_DEFAULT);
-            add_cand(1024u);
+        const uint32_t max_ub = ub_cfg > 0 ? (uint32_t) ub_cfg : BEL_PREFILL_UBATCH_MAX_DEFAULT;
+        if (ub_cfg <= 0 && n_prompt_tokens >= 1536) {
+            add_cand(BEL_PREFILL_UBATCH_MAX_DEFAULT);
         }
-        add_cand(BEL_PREFILL_UBATCH_MAX_DEFAULT);
-        add_cand(1024u);
+        for (uint32_t u : { 1024u, 512u, 256u }) {
+            if (u <= max_ub) {
+                add_cand(u);
+            }
+        }
         add_cand(orig_n_ubatch);
     }
 
@@ -6916,6 +6921,22 @@ int32_t llama_context::prefill_layer_major(
     int32_t processed = 0;
 
     int64_t t_s0_us = 0, t_dma_us = 0, t_gdn_us = 0, t_qsa_us = 0, t_act_us = 0, t_s2_us = 0, t_cb_us = 0;
+    int64_t t_last_prog_us = t_all0;
+    const int32_t lm_n_layers = std::max(1, lm_end - lm_start);
+    auto emit_prog = [&](const char * stage_lbl, int32_t layer_idx, int32_t n_sb_cur, double frac_sb, bool force) {
+        const int64_t now = ggml_time_us();
+        if (!force && (now - t_last_prog_us) < 800000) {
+            return;
+        }
+        t_last_prog_us = now;
+        const int32_t eff_tok = std::min(n_tokens, processed + (int32_t) (n_sb_cur * std::max(0.0, std::min(1.0, frac_sb))));
+        const double pct = 100.0 * eff_tok / std::max(1, n_tokens);
+        const double el_s = (now - t_all0) / 1000000.0;
+        const double tps = eff_tok / std::max(0.05, el_s);
+        std::fprintf(stderr, "prefill_layer_major: progress %.0f%% (%d/%d tok) stage=%s layer=%d/%d t=%.1fs (%.1f t/s)\n",
+                pct, eff_tok, n_tokens, stage_lbl, layer_idx, lm_n_layers, el_s, tps);
+        std::fflush(stderr);
+    };
 
     auto cleanup_lm = [&]() {
         invalidate_graph_cache(false);
@@ -6966,7 +6987,22 @@ int32_t llama_context::prefill_layer_major(
             return -2;
         }
 
+        const bool async_dma = bel_env_int("BEL_LM_ASYNC_DMA", 1) != 0 &&
+                prefill_stream_n_slots >= 2 &&
+                prefill_slot_upload_fn != nullptr &&
+                prefill_slot_sync_fn   != nullptr &&
+                !prefill_stream_layers.empty();
+
         // Stage 0: Head [0, lm_start) chunk-by-chunk + capture exact causal kpool/attn metadata
+        // Kick off first offloaded layer DMA on copy stream now so it finishes hidden behind Stage 0!
+        if (async_dma) {
+            const auto & sl0 = prefill_stream_layers[0];
+            prefill_slot_upload_fn(prefill_gpu_backend, &sl0, false);
+            for (int t = 0; t < sl0.n_tensors; ++t) {
+                prefill_stream_bytes_total += sl0.total_bytes[t];
+                prefill_stream_dma_total++;
+            }
+        }
         invalidate_graph_cache(false);
         lm_stream_in_stage1 = true;
         for (int32_t c = 0; c < K; ++c) {
@@ -7005,8 +7041,10 @@ int32_t llama_context::prefill_layer_major(
             }
             t_s0_us += ggml_time_us() - ts;
 
+            emit_prog("S0", 0, n_sb, 0.10 * ((double)(c + 1) / std::max(1, K)), false);
             if (c + 1 < K && !mctx_hyb->next()) break;
         }
+        emit_prog("S0", 0, n_sb, 0.10, true);
 
         // Stage 1: Layer-major [lm_start, lm_end) — upload each offloaded layer ONCE for all K chunks
         const bool orig_rs_replay = cparams.rs_replay;
@@ -7015,15 +7053,33 @@ int32_t llama_context::prefill_layer_major(
             const bool is_recr = model.hparams.is_recr(il);
             cparams.rs_replay = orig_rs_replay && is_recr;
             auto sit = il_to_stream.find(il);
+            int32_t cur_dma_slot = -1;
             if (sit != il_to_stream.end()) {
                 const int64_t td = ggml_time_us();
-                const auto & sl = prefill_stream_layers[sit->second];
-                for (int t = 0; t < sl.n_tensors; ++t) {
-                    ggml_backend_tensor_set_async(prefill_gpu_backend, const_cast<ggml_tensor *>(sl.tensors[t]), sl.hosts[t], 0, sl.total_bytes[t]);
-                    prefill_stream_bytes_total += sl.total_bytes[t];
-                    prefill_stream_dma_total++;
+                const size_t k_idx = sit->second;
+                const auto & sl = prefill_stream_layers[k_idx];
+                if (async_dma) {
+                    cur_dma_slot = sl.slot;
+                    // Compute stream waits only for this slot's copy event (0 CPU stall)
+                    prefill_slot_sync_fn(prefill_gpu_backend, cur_dma_slot, true);
+                    // Overlap next offloaded layer DMA into the alternate staging slot while this layer computes
+                    if (k_idx + 1 < prefill_stream_layers.size()) {
+                        const auto & sl_next = prefill_stream_layers[k_idx + 1];
+                        const bool wait_prev_compute = (k_idx + 1) >= (size_t) prefill_stream_n_slots;
+                        prefill_slot_upload_fn(prefill_gpu_backend, &sl_next, wait_prev_compute);
+                        for (int t = 0; t < sl_next.n_tensors; ++t) {
+                            prefill_stream_bytes_total += sl_next.total_bytes[t];
+                            prefill_stream_dma_total++;
+                        }
+                    }
+                } else {
+                    for (int t = 0; t < sl.n_tensors; ++t) {
+                        ggml_backend_tensor_set_async(prefill_gpu_backend, const_cast<ggml_tensor *>(sl.tensors[t]), sl.hosts[t], 0, sl.total_bytes[t]);
+                        prefill_stream_bytes_total += sl.total_bytes[t];
+                        prefill_stream_dma_total++;
+                    }
+                    ggml_backend_synchronize(prefill_gpu_backend);
                 }
-                ggml_backend_synchronize(prefill_gpu_backend);
                 t_dma_us += ggml_time_us() - td;
             }
 
@@ -7066,6 +7122,12 @@ int32_t llama_context::prefill_layer_major(
                 if (is_recr) t_gdn_us += dt_c;
                 else         t_qsa_us += dt_c;
             }
+            if (async_dma && cur_dma_slot >= 0) {
+                // Record compute completion on this slot so copy_stream can safely reuse it 2 layers later
+                prefill_slot_sync_fn(prefill_gpu_backend, cur_dma_slot, false);
+            }
+            const int32_t l_done = (il - lm_start) + 1;
+            emit_prog("S1", l_done, n_sb, 0.10 + 0.55 * ((double) l_done / lm_n_layers), l_done == lm_n_layers);
         }
 
         cparams.rs_replay = orig_rs_replay;
@@ -7125,6 +7187,7 @@ int32_t llama_context::prefill_layer_major(
                 }
                 t_cb_us += ggml_time_us() - tcb;
             }
+            emit_prog("S2", lm_n_layers, n_sb, 0.65 + 0.35 * ((double)(c + 1) / std::max(1, K)), c + 1 == K);
         }
 
         cleanup_lm();
@@ -7133,11 +7196,12 @@ int32_t llama_context::prefill_layer_major(
     }
 
     const double tot_ms = (ggml_time_us() - t_all0) / 1000.0;
-    LLAMA_LOG_INFO("%s: done tokens=%d in %.1f ms (%.1f t/s) [vram_act=%d S=%u K_max=%d | s0=%.0fms dma=%.0fms gdn=%.0fms qsa=%.0fms act=%.0fms s2=%.0fms mtp_cb=%.0fms]\n",
-            __func__, processed, tot_ms, processed * 1000.0 / std::max(1.0, tot_ms),
+    std::fprintf(stderr, "prefill_layer_major: done tokens=%d in %.1f ms (%.1f t/s) [vram_act=%d S=%u K_max=%d | s0=%.0fms dma=%.0fms gdn=%.0fms qsa=%.0fms act=%.0fms s2=%.0fms mtp_cb=%.0fms]\n",
+            processed, tot_ms, processed * 1000.0 / std::max(1.0, tot_ms),
             act_in_vram ? 1 : 0, S, max_K,
             t_s0_us / 1000.0, t_dma_us / 1000.0, t_gdn_us / 1000.0, t_qsa_us / 1000.0,
             t_act_us / 1000.0, t_s2_us / 1000.0, t_cb_us / 1000.0);
+    std::fflush(stderr);
 
     return processed;
 }

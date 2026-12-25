@@ -629,6 +629,8 @@ private:
     std::vector<ggml_cuda_prefill_stream_layer>            prefill_stream_layers;
     ggml_cuda_prefill_stream_plan                          prefill_stream_plan = {};
     void (*prefill_set_plan_fn)(ggml_backend_t, ggml_cuda_prefill_stream_plan *) = nullptr;
+    void (*prefill_slot_upload_fn)(ggml_backend_t, const ggml_cuda_prefill_stream_layer *, bool) = nullptr;
+    void (*prefill_slot_sync_fn)(ggml_backend_t, int32_t, bool) = nullptr;
     size_t prefill_stream_bytes_total = 0;
     size_t prefill_stream_dma_total   = 0;
 
