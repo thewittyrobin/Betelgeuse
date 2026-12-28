@@ -6214,6 +6214,11 @@ private:
                         while (cur_n + contig < max_n && input_tokens[cur_n + contig] != LLAMA_TOKEN_NULL) {
                             contig++;
                         }
+                        // Leave a 16-token margin before LLAMA_TOKEN_NULL so our post-LM recurrent snapshot
+                        // lands BEFORE media wrapper tokens (e.g. <|vision_start|>) that get removed when a client drops an image.
+                        if (cur_n + contig < slot.task->n_tokens() && input_tokens[cur_n + contig] == LLAMA_TOKEN_NULL && contig > 16) {
+                            contig -= 16;
+                        }
                         if (contig >= 2048) {
                             std::vector<llama_token> lm_toks((size_t) contig);
                             for (int32_t k = 0; k < contig; ++k) {
@@ -6263,9 +6268,17 @@ private:
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
-                        llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                        const int32_t cur_i = slot.prompt.n_tokens();
+                        llama_token cur_tok = input_tokens[cur_i];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
                             break; // end of text chunk
+                        }
+                        // Break 16 tokens ahead of an upcoming media chunk (once we added at least 1 token)
+                        // so post_decode() captures a recurrent snapshot safely before media wrapper tokens (<|vision_start|>).
+                        if (batch.size() > n_tokens_prev &&
+                            cur_i + 16 < slot.task->n_tokens() &&
+                            input_tokens[cur_i + 16] == LLAMA_TOKEN_NULL) {
+                            break;
                         }
 
                         // stop at the end of the shared prefix, the children are started from this state
@@ -6710,7 +6723,14 @@ private:
                 (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.prompt.n_tokens() > 0)) {
                 const llama_pos pnext = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
                 if (pnext > 0) {
-                    maybe_recr_snapshot(slot, pnext);
+                    bool pre_img_boundary = false;
+                    if (slot.task && slot.task->tokens.has_mtmd) {
+                        const int32_t pn = slot.prompt.n_tokens();
+                        if (pn > 0 && pn + 16 < slot.task->n_tokens() && slot.task->tokens[pn + 16] == LLAMA_TOKEN_NULL) {
+                            pre_img_boundary = true;
+                        }
+                    }
+                    maybe_recr_snapshot(slot, pnext, pre_img_boundary);
                 }
             }
         });
