@@ -6137,6 +6137,15 @@ private:
                             break;
                         }
 
+                        // Save a recurrent snapshot right before the media boundary so dropping/replacing
+                        // a trailing screenshot on the next turn restores here (0 replay) instead of pos=485.
+                        if (!has_mtmd && cur_token_idx > 0) {
+                            const llama_pos pnext_pre_img = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                            if (pnext_pre_img > 0) {
+                                maybe_recr_snapshot(slot, pnext_pre_img, /*force=*/true);
+                            }
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -6239,6 +6248,10 @@ private:
                                 slot.stats.set_prompt_last(ggml_time_us());
                                 metrics_queue_prompt((uint64_t) done_n);
                                 metrics_flush_prompt();
+                                const llama_pos pnext_lm = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                                if (pnext_lm > 0) {
+                                    maybe_recr_snapshot(slot, pnext_lm, /*force=*/true);
+                                }
                             } else if (done_n < -1) {
                                 send_error(slot, "layer-major prefill failed", ERROR_TYPE_SERVER);
                                 slot.release();
@@ -6665,8 +6678,8 @@ private:
             slot.recr_snaps.push_back({ pnext, slot.prompt.tokens.size(), std::move(snap) });
             static const size_t ring_max = [] {
                 const char * e = std::getenv("BEL_RECR_SNAP_RING");
-                const long v = e ? std::atol(e) : 4;
-                return (size_t) (v > 0 ? v : 4);
+                const long v = e ? std::atol(e) : 8;
+                return (size_t) (v > 0 ? v : 8);
             }();
             while (slot.recr_snaps.size() > ring_max) {
                 slot.recr_snaps.pop_front();
