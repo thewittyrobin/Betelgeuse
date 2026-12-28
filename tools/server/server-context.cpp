@@ -6277,7 +6277,8 @@ private:
                         // so post_decode() captures a recurrent snapshot safely before media wrapper tokens (<|vision_start|>).
                         if (batch.size() > n_tokens_prev &&
                             cur_i + 16 < slot.task->n_tokens() &&
-                            input_tokens[cur_i + 16] == LLAMA_TOKEN_NULL) {
+                            input_tokens[cur_i + 16] == LLAMA_TOKEN_NULL &&
+                            input_tokens[cur_i + 15] != LLAMA_TOKEN_NULL) {
                             break;
                         }
 
@@ -6726,7 +6727,9 @@ private:
                     bool pre_img_boundary = false;
                     if (slot.task && slot.task->tokens.has_mtmd) {
                         const int32_t pn = slot.prompt.n_tokens();
-                        if (pn > 0 && pn + 16 < slot.task->n_tokens() && slot.task->tokens[pn + 16] == LLAMA_TOKEN_NULL) {
+                        if (pn > 0 && pn + 16 < slot.task->n_tokens() &&
+                            slot.task->tokens[pn + 16] == LLAMA_TOKEN_NULL &&
+                            slot.task->tokens[pn + 15] != LLAMA_TOKEN_NULL) {
                             pre_img_boundary = true;
                         }
                     }
